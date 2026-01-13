@@ -3,153 +3,115 @@ package com.imiyar.removebutterknife.parser
 import com.imiyar.removebutterknife.utils.getLayoutRes
 import com.imiyar.removebutterknife.utils.underLineToHump
 import com.imiyar.removebutterknife.utils.withViewBinding
-import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.platform.ide.progress.ModalTaskOwner.project
-import com.intellij.psi.*
-import com.intellij.psi.search.GlobalSearchScope
+import com.intellij.psi.PsiClass
+import com.intellij.psi.PsiJavaFile
 
-class ActivityCodeParser(
-    project: Project,
-    private val vFile: VirtualFile,
-    psiJavaFile: PsiJavaFile,
-    private val psiClass: PsiClass
-) : BaseCodeParser(project, psiJavaFile, psiClass) {
+class ActivityCodeParser(project: Project, private val vFile: VirtualFile, psiJavaFile: PsiJavaFile, private val psiClass: PsiClass) :
+    BaseCodeParser(project, psiJavaFile, psiClass) {
 
-    init {
-        findBindViewAnnotation()
-        findOnClickAnnotation()
-    }
+    // [注意] 移除了 init 块，因为 execute() 方法现在控制所有流程
 
     override fun findViewInsertAnchor() {
-        // 1. 查找布局 ID 和所在方法
-        val initLayoutMethod = psiClass.findMethodsByName("initLayout", false).firstOrNull()
-        var layoutRes: String? = null
-        var layoutStatement: PsiStatement? = null
+        val onCreateMethod = psiClass.findMethodsByName("onCreate", false).firstOrNull() ?: return
+        var isLayoutFoundInOnCreate = false
 
-        initLayoutMethod?.body?.statements?.forEach { stmt ->
-            val text = stmt.text.trim()
-            if (text.contains("R.layout.")) {
-                layoutRes = text.getLayoutRes() // 提取 layout 名称
-                layoutStatement = stmt
-            }
-        }
+        // 1. 优先尝试：在 onCreate 中查找 setContentView(R.layout.xxx)
+        onCreateMethod.body?.statements?.forEach { statement ->
+            if (statement.text.trim().contains("R.layout.")) {
+                isLayoutFoundInOnCreate = true
+                val layoutRes = statement.text.trim().getLayoutRes()
+                val bindingName = layoutRes.underLineToHump().withViewBinding()
 
-        if (layoutRes == null) {
-            // 尝试从 onCreate 方法中查找 setContentView
-            val onCreateMethod = psiClass.findMethodsByName("onCreate", false).firstOrNull()
-            onCreateMethod?.body?.statements?.forEach { stmt ->
-                val text = stmt.text.trim()
-                if (text.startsWith("setContentView(R.layout.")) {
-                    layoutRes = text.getLayoutRes()
-                    layoutStatement = stmt
-                }
-            }
-        }
-
-        if (layoutRes == null) {
-            println("未找到布局文件设置")
-            return
-        }
-
-        // 2. 生成 Binding 类名
-        val bindingName = layoutRes!!.underLineToHump().withViewBinding() // ZhishikuLayoutBinding
-
-        // 3. 检查是否已存在 mBinding 字段
-        val hasBindingField = psiClass.allFields.any { it.name == "mBinding" }
-
-        if (!hasBindingField) {
-            // 4. 注入成员变量: private ZhishikuLayoutBinding mBinding;
-            addBindingField("private $bindingName mBinding;")
-        }
-
-        // 5. 添加 import 语句
-        addImportStatement(vFile, layoutRes!!)
-
-        // 6. 在 onCreate 方法中初始化 mBinding
-        val onCreateMethod = psiClass.findMethodsByName("onCreate", false).firstOrNull()
-        if (onCreateMethod != null) {
-            // 查找 setContentView 或 initLayout 调用
-            var targetStatement: PsiStatement? = null
-            onCreateMethod.body?.statements?.forEach { stmt ->
-                if (stmt.text.contains("setContentView(") || stmt.text.contains("initLayout()")) {
-                    targetStatement = stmt
-                }
-            }
-
-            if (targetStatement != null) {
-                // 在 setContentView/initLayout 之后初始化 mBinding
-                val inflateStatement = elementFactory.createStatementFromText(
-                    "mBinding = $bindingName.inflate(getLayoutInflater());",
-                    psiClass
+                val afterStatement = elementFactory.createStatementFromText(
+                    statement.text.toString().replace("R.layout.$layoutRes", "mBinding.getRoot()"), psiClass
+                )
+                val initStatement = elementFactory.createStatementFromText(
+                    "mBinding = $bindingName.inflate(getLayoutInflater());", psiClass
                 )
 
-                // 如果已有 setContentView，替换为 mBinding 的方式
-                if (targetStatement!!.text.contains("setContentView(R.layout.$layoutRes)")) {
-                    val newSetContentView = elementFactory.createStatementFromText(
-                        "setContentView(mBinding.getRoot());",
-                        psiClass
-                    )
-
-                    writeAction {
-                        // 先删除旧的 setContentView
-                        targetStatement!!.delete()
-                        // 添加新的 setContentView
-                        onCreateMethod.addAfter(newSetContentView, onCreateMethod.body?.statements?.lastOrNull())
-                        // 添加 mBinding 初始化
-                        onCreateMethod.addAfter(inflateStatement, newSetContentView)
-                    }
-                } else {
-                    // 只是添加 mBinding 初始化
-                    addMethodAfterStatement(onCreateMethod, targetStatement!!, inflateStatement)
-                }
+                addBindingField("private $bindingName mBinding;\n")
+                addBindViewListStatement(onCreateMethod, statement)
+                addMethodBeforeStatement(onCreateMethod, statement, initStatement)
+                changeBindingStatement(onCreateMethod, statement, afterStatement)
+                addImportStatement(vFile, layoutRes)
             }
         }
 
-        // 7. 全局替换变量引用 (viewId -> mBinding.viewId)
-        replaceAllBindViewReferences()
-    }
+        // 2. 如果 onCreate 中没找到，尝试从 BaseActivity 继承的方法查找 (initLayout/getLayoutId)
+        if (!isLayoutFoundInOnCreate) {
+            val layoutRes = findLayoutResFromBaseMethods()
+            if (layoutRes != null) {
+                handleBaseActivityPattern(onCreateMethod, layoutRes)
+            }
+        }
 
-    private fun replaceAllBindViewReferences() {
-        psiClass.methods.forEach { method ->
-            method.body?.accept(object : JavaRecursiveElementVisitor() {
-                override fun visitReferenceExpression(expression: PsiReferenceExpression) {
-                    super.visitReferenceExpression(expression)
-                    // 检查这个引用是否指向被 @BindView 标注的字段
-                    val resolved = expression.resolve()
-                    if (resolved is PsiField) {
-                        bindViewFieldLists.forEach { (fieldName, _) ->
-                            if (resolved.name == fieldName) {
-                                changeBindViewStatement(expression)
-                            }
-                        }
-                    }
-                }
+        // 3. 遍历所有方法，将旧的 View 变量引用替换为 mBinding.xxx
+        // 因为现在 deleteOldBindViewFields 是最后执行的，所以这里替换是安全的
+        psiClass.methods.forEach {
+            it.body?.statements?.forEach { statement ->
+                changeBindViewStatement(statement)
+            }
+        }
 
-                override fun visitStatement(statement: PsiStatement) {
-                    super.visitStatement(statement)
-                    // 也检查语句中的字段引用
+        // 4. 处理内部类
+        psiClass.innerClasses.forEach {
+            it.methods.forEach { method ->
+                method.body?.statements?.forEach { statement ->
                     changeBindViewStatement(statement)
                 }
-            })
+            }
+        }
+    }
+
+    /**
+     * 处理 BaseActivity 模式：在 onCreate 中找到 ButterKnife.bind 并插入 Binding 初始化代码
+     */
+    private fun handleBaseActivityPattern(onCreateMethod: com.intellij.psi.PsiMethod, layoutRes: String) {
+        val bindingName = layoutRes.underLineToHump().withViewBinding()
+
+        // 寻找 ButterKnife.bind(this) 作为插入锚点
+        var bindStatement = onCreateMethod.body?.statements?.find {
+            it.text.contains("ButterKnife.bind")
+        }
+
+        // 兜底逻辑：如果找不到 bind，尝试插在 onCreate 第一行（通常在 super 之后）
+        if (bindStatement == null) {
+            val statements = onCreateMethod.body?.statements
+            if (statements != null && statements.isNotEmpty()) {
+                bindStatement = statements[0]
+            }
+        }
+
+        if (bindStatement != null) {
+            // 生成 Binding 初始化代码
+            val initText = "mBinding = $bindingName.inflate(getLayoutInflater());"
+            // BaseActivity 模式下，最好重新 setContentView 以确保逻辑闭环
+            val setContentViewText = "setContentView(mBinding.getRoot());"
+
+            val initStatement = elementFactory.createStatementFromText(initText, psiClass)
+            val contentStatement = elementFactory.createStatementFromText(setContentViewText, psiClass)
+
+            // 1. 添加成员变量 private XxxBinding mBinding;
+            addBindingField("private $bindingName mBinding;\n")
+
+            // 2. 插入初始化代码
+            onCreateMethod.body?.addBefore(initStatement, bindStatement)
+            onCreateMethod.body?.addBefore(contentStatement, bindStatement)
+
+            // 3. 处理 @BindViews 集合类型的注入
+            addBindViewListStatement(onCreateMethod, bindStatement)
+
+            // 4. 添加 Import
+            addImportStatement(vFile, layoutRes)
+
+            // 注意：ButterKnife.bind 的删除操作已移至 BaseCodeParser 的 deleteButterKnifeBindStatement 统一处理
         }
     }
 
     override fun findClickInsertAnchor() {
-        val onCreateMethod = psiClass.findMethodsByName("onCreate", false).firstOrNull()
-        if (onCreateMethod != null) {
-            insertOnClickMethod(onCreateMethod)
-        }
-    }
-
-    private fun writeAction(runnable: Runnable) {
-        WriteCommandAction.runWriteCommandAction(
-            project,
-            "RemoveButterKnifeWriteAction",
-            "RemoveButterKnifeGroupID",
-            runnable,
-            psiJavaFile
-        )
+        val onCreateMethod = psiClass.findMethodsByName("onCreate", false).firstOrNull() ?: return
+        insertOnClickMethod(onCreateMethod)
     }
 }

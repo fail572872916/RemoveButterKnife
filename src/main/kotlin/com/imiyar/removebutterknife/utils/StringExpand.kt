@@ -5,14 +5,6 @@ import java.util.*
 import java.util.regex.Pattern
 
 /**
- * 从语句中提取布局资源名
- * 例如："setContentView(R.layout.zhishiku_layout)" -> "zhishiku_layout"
- */
-fun String.getLayoutRes(): String? {
-    val pattern = Regex("""R\.layout\.([a-zA-Z_][a-zA-Z0-9_]*)""")
-    return pattern.find(this)?.groupValues?.get(1)
-}
-/**
  * 下划线转驼峰
  */
 fun String.underLineToHump(): String {
@@ -26,7 +18,17 @@ fun String.underLineToHump(): String {
     return result
 }
 
-
+/**
+ * 根据字符串获取R.layout.后的布局文件
+ */
+fun String.getLayoutRes(): String {
+    val regex = ".+R\\.layout\\.(\\w+)"
+    val target = Pattern.compile(regex).matcher(this)
+    if (target.find()) {
+        return target.group(1)
+    }
+    return ""
+}
 
 /**
  * 根据字符串获取R.id或R2.id后的属性名称

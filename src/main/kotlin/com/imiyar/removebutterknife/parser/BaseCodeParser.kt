@@ -2,6 +2,7 @@ package com.imiyar.removebutterknife.parser
 
 import com.google.gson.JsonParser
 import com.imiyar.removebutterknife.utils.getAnnotationIds
+import com.imiyar.removebutterknife.utils.getLayoutRes // [新增] 需要引入这个扩展方法
 import com.imiyar.removebutterknife.utils.isOnlyContainsTarget
 import com.imiyar.removebutterknife.utils.underLineToHump
 import com.intellij.openapi.command.WriteCommandAction
@@ -23,17 +24,25 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
     protected val innerBindViewFieldLists = mutableListOf<Pair<String, String>>() // 需要使用fvb形式的类 -- @BindView的属性与单个字段
 
     val elementFactory = JavaPsiFacade.getInstance(project).elementFactory
+    // 新增：保存待删除的PsiField对象，最后统一删除，防止PSI结构提前失效
+    private val fieldsToDelete = mutableListOf<PsiField>()
+
 
     fun execute() {
+        // 1. 先收集信息，不要急着删除字段，否则后续定位会乱
+        collectBindViewAnnotation()
+        findOnClickAnnotation()
+
+        // 2. 插入代码、替换引用
         findViewInsertAnchor()
         findClickInsertAnchor()
+
+        // 3. 清理工作：删除旧字段、删除ButterKnife引用
+        deleteOldBindViewFields()
         deleteButterKnifeBindStatement()
     }
 
-    /**
-     * 遍历所有字段并找到@BindView注解
-     * @param isDelete 是否删除@BindView注解的字段 true -> 删除字段  false -> 仅删除注解
-     */
+    // ... [findBindViewAnnotation 保持不变] ...
     fun findBindViewAnnotation(isDelete: Boolean = true) {
         psiClass.fields.forEach {
             it.annotations.forEach { psiAnnotation ->
@@ -69,9 +78,7 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
     }
 
-    /**
-     * 遍历所有方法并找到@OnClick / @OnLongClick / @OnTouch注解
-     */
+    // ... [findOnClickAnnotation 保持不变] ...
     fun findOnClickAnnotation() {
         psiClass.methods.forEach {
             it.annotations.forEach { psiAnnotation ->
@@ -107,20 +114,71 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
 
     }
+    /**
+     * [修改] 仅收集 @BindView 信息，不执行删除操作
+     */
+    fun collectBindViewAnnotation() {
+        psiClass.fields.forEach { field ->
+            field.annotations.forEach { psiAnnotation ->
+                if (psiAnnotation.qualifiedName?.contains("BindView") == true) {
+                    // 标记该字段后续需要删除
+                    fieldsToDelete.add(field)
+
+                    if ((psiAnnotation.findAttributeValue("value")?.text?.getAnnotationIds()?.size ?: 0) > 1) {
+                        // 处理 @BindViews({R.id.a, R.id.b})
+                        val first = field.name
+                        val second = mutableListOf<String>()
+                        psiAnnotation.findAttributeValue("value")?.text?.getAnnotationIds()?.forEach { id ->
+                            second.add(id)
+                        }
+                        bindViewListFieldLists.add(Triple(field.type.toString(), first, second))
+                    } else {
+                        // 处理 @BindView(R.id.xxx)
+                        val first = field.name
+                        val second = psiAnnotation.findAttributeValue("value")?.lastChild?.text.toString()
+                        bindViewFieldLists.add(Pair(first, second))
+                        innerBindViewFieldLists.add(Pair(first, second))
+                    }
+                }
+            }
+        }
+    }
+    /**
+     * [新增] 统一删除之前标记的 @BindView 字段
+     */
+    private fun deleteOldBindViewFields() {
+        writeAction {
+            fieldsToDelete.forEach { field ->
+                if (field.isValid) {
+                    field.delete()
+                }
+            }
+        }
+    }
+    // ... [addBindingField, changeBindingStatement 等中间方法保持不变] ...
 
     /**
      * 添加mBinding变量
      */
     protected fun addBindingField(fieldStr: String) {
-        psiClass.addAfter(elementFactory.createFieldFromText(fieldStr, psiClass), psiClass.allFields.last())
+        val lBrace = psiClass.lBrace
+        if (lBrace != null) {
+            writeAction {
+                psiClass.addAfter(elementFactory.createFieldFromText(fieldStr, psiClass), lBrace)
+            }
+        } else {
+            // 兜底：如果找不到大括号，尝试插在第一个字段前
+            val firstField = psiClass.fields.firstOrNull()
+            writeAction {
+                if (firstField != null) {
+                    psiClass.addBefore(elementFactory.createFieldFromText(fieldStr, psiClass), firstField)
+                } else {
+                    psiClass.add(elementFactory.createFieldFromText(fieldStr, psiClass))
+                }
+            }
+        }
     }
 
-    /**
-     * 修改mBinding的初始化语句
-     * @param method 需要修改的语句所在的方法
-     * @param beforeStatement 修改前的语句
-     * @param afterStatement 修改后的语句
-     */
     protected fun changeBindingStatement(method: PsiMethod, beforeStatement: PsiStatement, afterStatement: PsiStatement) {
         writeAction {
             method.addAfter(afterStatement, beforeStatement)
@@ -128,28 +186,18 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
     }
 
-    /**
-     * 在方法中添加一个新的statement在目标statement的后面
-     */
     protected fun addMethodAfterStatement(method: PsiMethod, statement: PsiStatement, newStatement: PsiStatement) {
         writeAction {
             method.addAfter(newStatement, statement)
         }
     }
 
-    /**
-     * 在方法中添加一个新的statement在目标statement的前面
-     */
     protected fun addMethodBeforeStatement(method: PsiMethod, statement: PsiStatement, newStatement: PsiStatement) {
         writeAction {
             method.addBefore(newStatement, statement)
         }
     }
 
-    /**
-     * 添加import语句
-     * @param layoutRes 布局文件
-     */
     protected fun addImportStatement(vFile: VirtualFile, layoutRes: String) {
         val importList = psiJavaFile.importList
         val importStatement = elementFactory.createImportStatementOnDemand(getBindingJsonFile(vFile, layoutRes))
@@ -158,9 +206,6 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
     }
 
-    /**
-     * 为使用这种形式的@BindViews({R.id.layout_tab_equipment, R.id.layout_tab_community, R.id.layout_tab_home})添加list
-     */
     protected fun addBindViewListStatement(psiMethod: PsiMethod, psiStatement: PsiStatement) {
         bindViewListFieldLists.forEachIndexed { index, triple ->
             writeAction {
@@ -186,41 +231,28 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
     }
 
-    /**
-     * 把原本使用@BindView的属性修改为mBinding.xxx
-     * @param psiStatement 需要修改的statement
-     */
     protected fun changeBindViewStatement(expression: PsiReferenceExpression) {
         val fieldName = expression.referenceName ?: return
-
-        // 查找这个引用是否对应被@BindView标注的字段
         bindViewFieldLists.forEach { pair ->
             if (pair.first == fieldName) {
-                // 替换为 mBinding.xxx
                 val bindingFieldName = pair.second.underLineToHump()
                 val newExpression = elementFactory.createExpressionFromText(
                     "mBinding.$bindingFieldName",
                     expression.context
                 )
-
                 writeAction {
                     expression.replace(newExpression)
                 }
                 return
             }
         }
-
-        // 如果是列表字段
         bindViewListFieldLists.forEach { triple ->
             if (triple.second == fieldName) {
-                // 这个情况下不替换，因为列表已经在initView中处理了
                 return
             }
         }
     }
-    /**
-     * 把原本使用@BindView的属性修改为mBinding.xxx（重载版，用于PsiStatement）
-     */
+
     protected fun changeBindViewStatement(statement: PsiStatement) {
         var replaceText = statement.text.trim()
         var changed = false
@@ -244,32 +276,50 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
     }
 
-    /**
-     * 插入initListener方法(ViewBinding使用)
-     * @param psiMethod 需要插入的地方（如：Activity的onCreate、Fragment的oonViewCreated）
-     */
+    // ========================================================================
+    // [修改点] 插入initListener方法
+    // 逻辑变更：优先检查方法是否存在。
+    // 如果存在（BaseActivity子类常会override该方法），则直接追加代码，不创建新方法。
+    // ========================================================================
     protected fun insertOnClickMethod(psiMethod: PsiMethod, isVB: Boolean = true, parameterName: String = "") {
+        // 检查是否已经存在 initListener 方法
         val psiMethods = psiClass.findMethodsByName("initListener", false)
-        if (psiMethods.isEmpty() && (onClickMethodLists.isNotEmpty() || onLongClickMethodLists.isNotEmpty() || onTouchMethodLists.isNotEmpty())) {
-            val createMethod = elementFactory.createMethodFromText("private void initListener() {}\n", psiClass)
-            val psiStatement = elementFactory.createStatementFromText("initListener();", psiClass)
-            writeAction {
-                psiMethod.addAfter(psiStatement, psiMethod.body?.statements?.last())
-                psiClass.addAfter(createMethod, psiMethod)
 
-                val listenerMethod = psiClass.findMethodsByName("initListener", false)[0]
-                if (isVB) {
-                    insertOnClickStatementByVB(listenerMethod)
-                } else {
-                    insertOnClickStatementByFVB(listenerMethod, parameterName)
+        if (psiMethods.isNotEmpty()) {
+            // 情况1：方法已存在 (如 PlanMoneyActivity 中重写了 initListener)
+            val listenerMethod = psiMethods[0]
+            // 如果只有点击事件需要处理，我们直接追加到现有方法末尾
+            if (onClickMethodLists.isNotEmpty() || onLongClickMethodLists.isNotEmpty() || onTouchMethodLists.isNotEmpty()) {
+                writeAction {
+                    if (isVB) {
+                        insertOnClickStatementByVB(listenerMethod)
+                    } else {
+                        insertOnClickStatementByFVB(listenerMethod, parameterName)
+                    }
+                }
+            }
+        } else {
+            // 情况2：方法不存在，创建并调用
+            if (onClickMethodLists.isNotEmpty() || onLongClickMethodLists.isNotEmpty() || onTouchMethodLists.isNotEmpty()) {
+                val createMethod = elementFactory.createMethodFromText("private void initListener() {}\n", psiClass)
+                val psiStatement = elementFactory.createStatementFromText("initListener();", psiClass)
+                writeAction {
+                    psiMethod.addAfter(psiStatement, psiMethod.body?.statements?.last())
+                    psiClass.addAfter(createMethod, psiMethod)
+
+                    val listenerMethod = psiClass.findMethodsByName("initListener", false)[0]
+                    if (isVB) {
+                        insertOnClickStatementByVB(listenerMethod)
+                    } else {
+                        insertOnClickStatementByFVB(listenerMethod, parameterName)
+                    }
                 }
             }
         }
     }
 
-    /**
-     * 在initListener中插入setOnClickListener语句
-     */
+    // ... [insertOnClickStatementByVB, insertOnClickStatementByFVB, insertInitViewMethod 等保持不变] ...
+
     private fun insertOnClickStatementByVB(psiMethod: PsiMethod) {
         onClickMethodLists.forEach { pair ->
             psiMethod.lastChild.add(elementFactory.createStatementFromText(getOnClickStatement(pair), psiClass))
@@ -282,9 +332,6 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
     }
 
-    /**
-     * 使用findViewById插入的@OnClick监听
-     */
     protected fun insertOnClickStatementByFVB(psiMethod: PsiMethod, parameterName: String) {
         onClickMethodLists.forEach { pair ->
             psiMethod.lastChild.add(elementFactory.createStatementFromText(getOnClickStatement(pair, parameterName), psiClass))
@@ -297,9 +344,6 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
     }
 
-    /**
-     * 判断并插入initView()方法
-     */
     protected fun insertInitViewMethod(psiMethod: PsiMethod, afterStatement: PsiStatement) {
         val psiMethods = psiClass.findMethodsByName("initView", false)
         if (psiMethods.isEmpty()) {
@@ -318,9 +362,6 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
     }
 
-    /**
-     * 删除ButterKnife的import语句、绑定语句、解绑语句
-     */
     private fun deleteButterKnifeBindStatement() {
         writeAction {
             psiJavaFile.importList?.importStatements?.forEach {
@@ -353,9 +394,7 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
     }
 
-    /**
-     * 插入的@OnClcik替代语句
-     */
+    // ... [getOnClickStatement 等辅助方法保持不变] ...
     private fun getOnClickStatement(pair: Pair<String, String>, parameterName: String = ""): String {
         return if (parameterName.isNotEmpty()) {
             (if (parameterName == "null") "findViewById" else "$parameterName.findViewById") + "(R.id.${pair.first}).setOnClickListener(view -> ${pair.second});\n"
@@ -364,9 +403,6 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
     }
 
-    /**
-     * 插入的@OnLongClcik替代语句
-     */
     private fun getOnLongClickStatement(pair: Pair<String, String>, parameterName: String = ""): String {
         return if (parameterName.isNotEmpty()) {
             (if (parameterName == "null") "findViewById" else "$parameterName.findViewById") + "(R.id.${pair.first}).setOnLongClickListener(view -> {\n" +
@@ -381,9 +417,6 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
     }
 
-    /**
-     * 插入的@OnTouch替代语句
-     */
     private fun getOnTouchStatement(pair: Pair<String, String>, parameterName: String = ""): String {
         return if (parameterName.isNotEmpty()) {
             (if (parameterName == "null") "findViewById" else "$parameterName.findViewById") + "(R.id.${pair.first}).setOnTouchListener((view, event) -> {\n" +
@@ -398,9 +431,8 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         }
     }
 
-    /**
-     * 获取生成的Binding映射文件，并拿到该Binding类的包路径
-     */
+    // ... [getBindingJsonFile, readJsonFile, writeAction 保持不变] ...
+
     private fun getBindingJsonFile(vFile: VirtualFile, layoutRes: String): String {
         val listFilesName = mutableListOf<String>()
         var fileName = vFile.parent
@@ -422,7 +454,6 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
             }
         }
 
-        // 优先判断该文件所属的module下的json映射文件，若找不到需要的Binding类，再遍历所有module寻找json文件
         if (bindImportClass.isNotEmpty()) {
             return bindImportClass
         } else {
@@ -444,7 +475,6 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
                         jsonFile = jsonFile.listFiles()[0]
                     }
                 }
-                // 拿到json文件并拿到我们需要的Binding类包名，用于添加import
                 if (jsonFile.isFile) {
                     val jsonObject = JsonParser.parseString(readJsonFile(jsonFile)).asJsonObject
                     if (jsonObject.get("mappings").asJsonObject.get(layoutRes) != null) {
@@ -460,9 +490,6 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         return bindImportClass
     }
 
-    /**
-     * 把viewBinding生成的映射文件解析成json字符串
-     */
     private fun readJsonFile(jsonFile: File): String {
         val sb = StringBuffer()
         BufferedReader(InputStreamReader(FileInputStream(jsonFile), "UTF-16BE")).useLines { lines ->
@@ -478,10 +505,32 @@ open class BaseCodeParser(val project: Project, val psiJavaFile: PsiJavaFile, pr
         WriteCommandAction.runWriteCommandAction(project, commandName, "RemoveButterKnifeGroupID", runnable, psiJavaFile)
     }
 
-    // 寻找viewBinding插入的锚点
+    // ========================================================================
+    // [新增] 供 ActivityCodeParser 等子类调用，用于从 initLayout/getLayoutId 中提取布局ID
+    // ========================================================================
+    protected fun findLayoutResFromBaseMethods(): String? {
+        // 常见的 BaseActivity 定义布局的方法名
+        val targetMethods = listOf("initLayout", "getLayoutId", "getLayoutResId")
+
+        for (methodName in targetMethods) {
+            val method = psiClass.findMethodsByName(methodName, false).firstOrNull()
+            if (method != null) {
+                val body = method.body ?: continue
+                for (statement in body.statements) {
+                    // 查找 return 语句且包含 R.layout
+                    if (statement is PsiReturnStatement && statement.text.contains("R.layout.")) {
+                        return statement.text.trim().getLayoutRes()
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+
+
     open fun findViewInsertAnchor() {}
 
-    // 寻找clickListener插入的锚点
     open fun findClickInsertAnchor() {}
 
 }
