@@ -12,17 +12,17 @@ class DialogCodeParser(project: Project, psiJavaFile: PsiJavaFile, private val p
     private var resultStatement: PsiStatement? = null
 
     init {
-        findBindViewAnnotation(false)
-        findOnClickAnnotation()
+//        findBindViewAnnotation(false)
+//        findOnClickAnnotation()
     }
 
     override fun findViewInsertAnchor() {
         findMethodByButterKnifeBind()
-        resultMethod?.let { method ->
-            resultStatement?.let { statement ->
-                insertInitViewMethod(method, statement)
-            }
-        }
+//        resultMethod?.let { method ->
+//            resultStatement?.let { statement ->
+//                insertInitViewMethod(method, statement)
+//            }
+//        }
     }
 
     /**

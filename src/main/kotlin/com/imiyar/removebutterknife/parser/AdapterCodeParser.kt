@@ -9,8 +9,8 @@ import com.intellij.psi.PsiStatement
 class AdapterCodeParser(project: Project, psiJavaFile: PsiJavaFile, private val psiClass: PsiClass) : BaseCodeParser(project, psiJavaFile, psiClass) {
 
     init {
-        findBindViewAnnotation(false)
-        findOnClickAnnotation()
+//        findBindViewAnnotation(false)
+//        findOnClickAnnotation()
     }
 
     private var resultMethod: PsiMethod? = null
@@ -19,17 +19,17 @@ class AdapterCodeParser(project: Project, psiJavaFile: PsiJavaFile, private val 
     override fun findViewInsertAnchor() {
         findMethodByButterKnifeBind()
         val parameterName = findMethodParameterName()
-        resultMethod?.let {
-            innerBindViewFieldLists.forEach { pair ->
-                resultStatement?.let { statement ->
-                    if (parameterName.isNotEmpty()) {
-                        addMethodAfterStatement(it, statement, elementFactory.createStatementFromText("${pair.first} = $parameterName.findViewById(R.id.${pair.second});", psiClass))
-                    } else {
-                        addMethodAfterStatement(it, statement, elementFactory.createStatementFromText("${pair.first} = itemView.findViewById(R.id.${pair.second});", psiClass))
-                    }
-                }
-            }
-        }
+//        resultMethod?.let {
+//            innerBindViewFieldLists.forEach { pair ->
+//                resultStatement?.let { statement ->
+//                    if (parameterName.isNotEmpty()) {
+//                        addMethodAfterStatement(it, statement, elementFactory.createStatementFromText("${pair.first} = $parameterName.findViewById(R.id.${pair.second});", psiClass))
+//                    } else {
+//                        addMethodAfterStatement(it, statement, elementFactory.createStatementFromText("${pair.first} = itemView.findViewById(R.id.${pair.second});", psiClass))
+//                    }
+//                }
+//            }
+//        }
     }
 
     /**
@@ -69,13 +69,13 @@ class AdapterCodeParser(project: Project, psiJavaFile: PsiJavaFile, private val 
 
     override fun findClickInsertAnchor() {
         val parameterName = findMethodParameterName()
-        resultMethod?.let {
-            if (parameterName.isNotEmpty()) {
-                insertOnClickStatementByFVB(it, parameterName)
-            } else {
-                insertOnClickStatementByFVB(it, "itemView")
-            }
-        }
+//        resultMethod?.let {
+//            if (parameterName.isNotEmpty()) {
+//                insertOnClickStatementByFVB(it, parameterName)
+//            } else {
+//                insertOnClickStatementByFVB(it, "itemView")
+//            }
+//        }
     }
 
 }
